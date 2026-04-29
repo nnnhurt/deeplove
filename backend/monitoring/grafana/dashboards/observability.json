@@ -1,0 +1,155 @@
+{
+  "uid": "eeg-observability",
+  "title": "EEG: Очередь и инференс",
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "RabbitMQ: сообщений в очереди (ready+unacked)",
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rabbitmq_queue_messages",
+          "legendFormat": "total"
+        },
+        {
+          "refId": "B",
+          "expr": "rabbitmq_queue_messages_ready",
+          "legendFormat": "ready"
+        },
+        {
+          "refId": "C",
+          "expr": "rabbitmq_queue_messages_unacked",
+          "legendFormat": "unacked"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "RabbitMQ: пропускная способность (publish / ack) msg/s",
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(rabbitmq_channel_messages_published_total[1m]))",
+          "legendFormat": "published/s"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(rabbitmq_channel_messages_acked_total[1m]))",
+          "legendFormat": "acked/s"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "model_stub: среднее время инференса (сек)",
+      "gridPos": { "x": 0, "y": 8, "w": 24, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(eeg_infer_seconds_sum[5m]) / rate(eeg_infer_seconds_count[5m])",
+          "legendFormat": "avg"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(eeg_infer_seconds_sum{mode=\"features_wsn\"}[5m]) / rate(eeg_infer_seconds_count{mode=\"features_wsn\"}[5m])",
+          "legendFormat": "avg features_wsn"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(eeg_infer_seconds_sum{mode=\"csv\"}[5m]) / rate(eeg_infer_seconds_count{mode=\"csv\"}[5m])",
+          "legendFormat": "avg csv"
+        },
+        {
+          "refId": "D",
+          "expr": "rate(eeg_infer_seconds_sum{mode=\"pair\"}[5m]) / rate(eeg_infer_seconds_count{mode=\"pair\"}[5m])",
+          "legendFormat": "avg pair"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "model_stub: p95 время инференса (сек)",
+      "gridPos": { "x": 0, "y": 16, "w": 24, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(eeg_infer_seconds_bucket[5m])))",
+          "legendFormat": "p95 all"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(eeg_infer_seconds_bucket{mode=\"features_wsn\"}[5m])))",
+          "legendFormat": "p95 features_wsn"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(eeg_infer_seconds_bucket{mode=\"csv\"}[5m])))",
+          "legendFormat": "p95 csv"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "REST: RPS по эндпоинтам (model_stub + konvertor)",
+      "gridPos": { "x": 0, "y": 24, "w": 24, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (service, path, method) (rate(http_requests_total{service=~\"model_stub|konvertor\"}[1m]))",
+          "legendFormat": "{{service}} {{method}} {{path}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "REST: p95 latency (сек) по эндпоинтам (model_stub + konvertor)",
+      "gridPos": { "x": 0, "y": 32, "w": 24, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, service, path, method) (rate(http_request_seconds_bucket{service=~\"model_stub|konvertor\"}[5m])))",
+          "legendFormat": "{{service}} {{method}} {{path}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "REST: ошибки (5xx) req/s (model_stub + konvertor)",
+      "gridPos": { "x": 0, "y": 40, "w": 24, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (service, path, method) (rate(http_requests_total{service=~\"model_stub|konvertor\", status=~\"5..\"}[1m]))",
+          "legendFormat": "{{service}} {{method}} {{path}}"
+        }
+      ]
+    }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  }
+}
+

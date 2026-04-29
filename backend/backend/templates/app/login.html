@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Вход{% endblock %}
+{% block content %}
+<div class="card narrow">
+    <h1>Вход</h1>
+    {% if form.non_field_errors %}
+        <div class="form-error">{{ form.non_field_errors }}</div>
+    {% endif %}
+    <form method="post" class="stack-form" action="{% url 'login' %}">
+        {% csrf_token %}
+        <div class="field">
+            <label for="id_username">Имя пользователя</label>
+            <input type="text" name="username" id="id_username" required autofocus maxlength="150" autocomplete="username" class="input">
+        </div>
+        <div class="field">
+            <label for="id_password">Пароль</label>
+            <input type="password" name="password" id="id_password" required autocomplete="current-password" class="input">
+        </div>
+        <input type="hidden" name="next" value="{{ next|default:'' }}">
+        <button type="submit" class="btn btn-primary btn-block">Войти</button>
+    </form>
+    <p class="muted">Нет аккаунта? <a href="{% url 'register' %}">Регистрация</a></p>
+</div>
+{% endblock %}

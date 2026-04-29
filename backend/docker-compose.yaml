@@ -1,0 +1,197 @@
+services:
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    command: sh -c "rabbitmq-plugins enable --offline rabbitmq_prometheus && rabbitmq-server"
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+    networks:
+      - app_network
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # PostgreSQL база данных
+  db:
+    image: postgres:16
+    env_file: .env
+    volumes:
+      - ../db:/var/lib/postgresql/data
+    networks:
+      - app_network
+    healthcheck: 
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  konvertor:
+    build:
+      context: ../konvertor
+    env_file: .env
+    environment:
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+      - KONVERTOR_PUBLIC_URL=http://konvertor:8001
+      - AWS_ACCESS_KEY_ID=seaweedfs
+      - AWS_SECRET_ACCESS_KEY=seaweedfs_secret
+      - AWS_STORAGE_BUCKET_NAME=django-media
+      - AWS_S3_ENDPOINT_URL=http://s3:8333
+      - EEG_POPULATION_MEAN_PATH=/app/population_mean.npy
+    ports:
+      - "127.0.0.1:8001:8001"
+    networks:
+      - app_network
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      s3:
+        condition: service_started
+    volumes:
+      - ../eeg_weight.pkl:/app/eeg_weight.pkl:ro
+      - ../population_mean.npy:/app/population_mean.npy:ro
+
+  # Django приложение
+  web_backend:
+    build:
+      context: . 
+    env_file: .env
+    volumes: 
+      - ./backend:/app
+    environment:
+      - CONVERTER_SERVICE_URL=http://konvertor:8001
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+      # Добавляем переменные для SeaweedFS S3
+      - AWS_ACCESS_KEY_ID=seaweedfs
+      - AWS_SECRET_ACCESS_KEY=seaweedfs_secret
+      - AWS_STORAGE_BUCKET_NAME=django-media
+      - AWS_S3_ENDPOINT_URL=http://s3:8333
+      - AWS_S3_USE_SSL=False
+      - AWS_S3_VERIFY=False
+      - AWS_DEFAULT_ACL=None
+      # Отключаем проверку чексумм для совместимости с SeaweedFS
+      - AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+      - AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/api/health/ || exit 1"]
+    networks:
+      app_network:
+        aliases:
+          - web-backend
+    depends_on:
+      db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      konvertor:
+        condition: service_started
+    command: sh -c "python manage.py migrate && python manage.py runserver 0.0.0.0:8000"
+
+  model_stub:
+    build:
+      context: ../model_stub
+    ports:
+      - "127.0.0.1:8002:8002"
+    networks:
+      - app_network
+    volumes:
+      - ../eeg_weight.pkl:/app/eeg_weight.pkl:ro
+    environment:
+      - EEG_MODEL_ARTIFACT_PATH=/app/eeg_weight.pkl
+
+  rabbitmq_consumer:
+    build:
+      context: .
+    env_file: .env
+    volumes:
+      - ./backend:/app
+    environment:
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+      - MODEL_STUB_URL=http://model_stub:8002
+    networks:
+      - app_network
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      model_stub:
+        condition: service_started
+    command: sh -c "python manage.py run_rabbitmq_consumer"
+
+  # Nginx
+  nginx: 
+    image: nginx:mainline
+    restart: unless-stopped
+    ports:
+      - 127.0.0.1:80:80
+    volumes:
+      - ./default.conf:/etc/nginx/conf.d/default.conf
+    networks:
+      - app_network
+    depends_on:
+      web_backend:
+        condition: service_healthy
+
+  # SeaweedFS Master сервер
+  s3:
+    image: chrislusf/seaweedfs:latest
+    ports:
+      - "9333:9333"  # Master Port
+      - "8080:8080"  # Volume Port
+      - "8888:8888"  # Filer HTTP Port
+      - "8333:8333"  # S3 Port
+    volumes:
+      - ../s3_data:/data
+      - ./s3_config.json:/etc/seaweedfs/s3.json
+    command: "server -dir=/data -filer=true -s3=true -s3.config=/etc/seaweedfs/s3.json -ip.bind=0.0.0.0"
+    restart: unless-stopped
+    networks:
+      - app_network
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    networks:
+      - app_network
+    depends_on:
+      web_backend:
+        condition: service_started
+      konvertor:
+        condition: service_started
+      model_stub:
+        condition: service_started
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    networks:
+      - app_network
+    depends_on:
+      prometheus:
+        condition: service_started
+    
+
+volumes:
+  db:
+  seaweedfs_master_data:
+  seaweedfs_volume_data:
+  seaweedfs_filer_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  app_network:
+    driver: bridge

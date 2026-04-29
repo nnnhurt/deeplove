@@ -1,0 +1,298 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Загрузка ЭЭГ{% endblock %}
+{% block content %}
+<div class="layout-split">
+    <div class="card">
+        <h1>Загрузить файл ЭЭГ</h1>
+        <p class="muted">Форматы: <code>.fif</code>, <code>.fif.gz</code>, BrainVision <code>.vhdr</code>, <code>.vmrk</code>, <code>.vmrb</code>.</p>
+        <form method="post" enctype="multipart/form-data" class="stack-form">
+            {% csrf_token %}
+            {% for field in form %}
+                <div class="field">
+                    <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+                    {{ field }}
+                    {% for err in field.errors %}<span class="error">{{ err }}</span>{% endfor %}
+                </div>
+            {% endfor %}
+            <button type="submit" class="btn btn-primary">Отправить</button>
+        </form>
+    </div>
+    <div class="card">
+        <h2>Ваши файлы</h2>
+        {% if records %}
+            <ul class="file-list">
+                {% for r in records %}
+                    <li data-record-id="{{ r.id }}">
+                        <span class="file-name">{{ r.filename }}</span>
+                        <span class="badge badge-{{ r.status }}" data-role="status-badge">{{ r.get_status_display }}</span>
+                        <time class="muted">{{ r.created_at|date:"d.m.Y H:i" }}</time>
+                        <div data-role="result" style="margin-top: .35rem;">
+                            {% if r.status == "completed" and r.result_pred %}
+                                <div class="muted">
+                                    Результат: <strong>{{ r.result_pred }}</strong>
+                                    {% if r.result_proba %}
+                                        <span class="muted">
+                                            (
+                                            REST={{ r.result_proba.REST|floatformat:3 }},
+                                            ARITHMETIC={{ r.result_proba.ARITHMETIC|floatformat:3 }}
+                                            )
+                                        </span>
+                                    {% endif %}
+                                </div>
+                            {% endif %}
+                            {% if r.status == "failed" and r.error_message %}
+                                <div class="form-error" style="white-space: pre-wrap;">
+                                    {{ r.error_message }}
+                                </div>
+                            {% endif %}
+                        </div>
+                    </li>
+                {% endfor %}
+            </ul>
+        {% else %}
+            <p class="muted">Пока нет загрузок.</p>
+        {% endif %}
+    </div>
+</div>
+
+<div id="result-toast-root" aria-live="polite" aria-atomic="true"></div>
+<style>
+  #result-toast-root{
+    position: fixed;
+    right: 18px;
+    bottom: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    z-index: 9999;
+    max-width: min(520px, calc(100vw - 36px));
+  }
+  .toast{
+    background: #111827;
+    color: #fff;
+    border: 1px solid rgba(255,255,255,.10);
+    border-radius: 12px;
+    padding: 12px 14px;
+    box-shadow: 0 12px 30px rgba(0,0,0,.25);
+    display: flex;
+    gap: 12px;
+    align-items: flex-start;
+  }
+  .toast .toast-title{ font-weight: 700; margin: 0 0 2px 0; }
+  .toast .toast-body{ margin: 0; opacity: .95; }
+  .toast .toast-close{
+    margin-left: auto;
+    background: transparent;
+    border: 0;
+    color: rgba(255,255,255,.75);
+    cursor: pointer;
+    font-size: 18px;
+    line-height: 1;
+    padding: 0 2px;
+  }
+  .toast.toast-success{ border-color: rgba(34,197,94,.35); }
+  .toast.toast-error{ border-color: rgba(239,68,68,.35); }
+</style>
+
+<script>
+(() => {
+  const API_URL = "/api/files/";
+  const POLL_MS = 2000;
+  const originalTitle = document.title;
+  let unseenResults = 0;
+  let titleTimer = null;
+  let titleFlip = false;
+  const lastStatusById = new Map();
+
+  function asPercent(x) {
+    const n = Number(x);
+    if (!Number.isFinite(n)) return null;
+    return Math.round(n * 1000) / 10; // 1 знак после запятой
+  }
+
+  function escapeHtml(s) {
+    return String(s)
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll("\"", "&quot;")
+      .replaceAll("'", "&#039;");
+  }
+
+  function buildHumanText(pred, proba) {
+    if (!pred || !proba || typeof proba !== "object") return null;
+    const pRest = asPercent(proba.REST);
+    const pAr = asPercent(proba.ARITHMETIC);
+    if (pred === "ARITHMETIC" && pAr != null) {
+      return `Субъект решает арифметическую задачу с вероятностью ${pAr}%`;
+    }
+    if (pred === "REST" && pRest != null) {
+      return `Субъект отдыхает с вероятностью ${pRest}%`;
+    }
+    return null;
+  }
+
+  function ensureTitleTwinkle() {
+    if (!document.hidden) return;
+    if (titleTimer != null) return;
+    titleTimer = window.setInterval(() => {
+      if (!document.hidden || unseenResults <= 0) return;
+      titleFlip = !titleFlip;
+      document.title = titleFlip ? `${unseenResults} новых результатов` : originalTitle;
+    }, 900);
+  }
+
+  function stopTitleTwinkle() {
+    if (titleTimer != null) {
+      window.clearInterval(titleTimer);
+      titleTimer = null;
+    }
+    titleFlip = false;
+    document.title = originalTitle;
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      unseenResults = 0;
+      stopTitleTwinkle();
+    } else if (unseenResults > 0) {
+      ensureTitleTwinkle();
+    }
+  });
+
+  function toast(type, title, body) {
+    const root = document.getElementById("result-toast-root");
+    if (!root) return;
+    const el = document.createElement("div");
+    el.className = `toast toast-${type}`;
+    el.innerHTML = `
+      <div>
+        <div class="toast-title">${escapeHtml(title)}</div>
+        <div class="toast-body">${escapeHtml(body)}</div>
+      </div>
+      <button class="toast-close" type="button" aria-label="Закрыть">×</button>
+    `;
+    const close = el.querySelector(".toast-close");
+    if (close) close.addEventListener("click", () => el.remove());
+    root.appendChild(el);
+    window.setTimeout(() => { el.remove(); }, 5000);
+  }
+
+  function notifyNewResultById(id, rec) {
+    const li = document.querySelector(`li[data-record-id="${CSS.escape(String(id))}"]`);
+    const fileName = (li?.querySelector(".file-name")?.textContent || rec.filename || "файл").trim();
+    const human = buildHumanText(rec.result_pred, rec.result_proba);
+    const p = rec.result_proba && typeof rec.result_proba === "object"
+      ? asPercent(rec.result_proba[rec.result_pred])
+      : null;
+    const details = human || `Результат: ${rec.result_pred}${p != null ? ` (${p}%)` : ""}`;
+
+    toast("success", "Результат получен", `${fileName}: ${details}`);
+
+    if (document.hidden) {
+      unseenResults += 1;
+      ensureTitleTwinkle();
+    }
+  }
+
+  function updateRow(li, rec) {
+    const badge = li.querySelector('[data-role="status-badge"]');
+    const result = li.querySelector('[data-role="result"]');
+    if (!badge || !result) return;
+
+    badge.className = `badge badge-${rec.status}`;
+    badge.textContent = rec.status_display || rec.status;
+
+    if (rec.status === "completed" && rec.result_pred) {
+      const human = buildHumanText(rec.result_pred, rec.result_proba);
+      const rest = rec.result_proba && rec.result_proba.REST != null ? Number(rec.result_proba.REST) : null;
+      const ar = rec.result_proba && rec.result_proba.ARITHMETIC != null ? Number(rec.result_proba.ARITHMETIC) : null;
+      const restTxt = Number.isFinite(rest) ? rest.toFixed(3) : "-";
+      const arTxt = Number.isFinite(ar) ? ar.toFixed(3) : "-";
+
+      result.innerHTML = `
+        <div class="muted">
+          ${human ? `<div><strong>${escapeHtml(human)}</strong></div>` : ""}
+          <div>Результат: <strong>${escapeHtml(rec.result_pred)}</strong>
+            <span class="muted">(REST=${escapeHtml(restTxt)}, ARITHMETIC=${escapeHtml(arTxt)})</span>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (rec.status === "failed" && rec.error_message) {
+      result.innerHTML = `<div class="form-error" style="white-space: pre-wrap;">${escapeHtml(rec.error_message)}</div>`;
+      return;
+    }
+
+    // pending/processing: очищаем блок результата, чтобы он появлялся автоматически
+    result.innerHTML = "";
+  }
+
+  async function poll() {
+    const rows = Array.from(document.querySelectorAll("li[data-record-id]"));
+    if (!rows.length) return;
+
+    const ids = new Set(rows.map(li => li.getAttribute("data-record-id")).filter(Boolean));
+    if (!ids.size) return;
+
+    const resp = await fetch(API_URL, { credentials: "same-origin" });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const list = Array.isArray(data) ? data : (Array.isArray(data.results) ? data.results : []);
+
+    const byId = new Map(list.map(r => [String(r.id), r]));
+    const newlyCompleted = [];
+    const newlyFailed = [];
+
+    for (const li of rows) {
+      const id = li.getAttribute("data-record-id");
+      const rec = byId.get(String(id));
+      if (!rec) continue;
+
+      const prev = lastStatusById.get(String(id));
+      // Первый прогон после загрузки: инициализируем состояния без уведомлений.
+      if (prev === undefined) {
+        lastStatusById.set(String(id), rec.status);
+      } else if (prev !== rec.status) {
+        lastStatusById.set(String(id), rec.status);
+        if (rec.status === "completed" && rec.result_pred) newlyCompleted.push(rec);
+        if (rec.status === "failed" && rec.error_message) newlyFailed.push(rec);
+      }
+
+      updateRow(li, rec);
+    }
+
+    // Уведомление только о САМОМ свежем результате (если их несколько между поллами).
+    if (newlyCompleted.length) {
+      const last = newlyCompleted
+        .slice()
+        .sort((a, b) => String(a.updated_at || "").localeCompare(String(b.updated_at || "")))
+        .pop();
+      if (last) notifyNewResultById(last.id, last);
+    }
+
+    // Ошибки не просили ограничивать "только последней", но чтобы не спамить — тоже показываем только последнюю.
+    if (newlyFailed.length) {
+      const lastFail = newlyFailed
+        .slice()
+        .sort((a, b) => String(a.updated_at || "").localeCompare(String(b.updated_at || "")))
+        .pop();
+      if (lastFail) {
+        const li = document.querySelector(`li[data-record-id="${CSS.escape(String(lastFail.id))}"]`);
+        const fileName = (li?.querySelector(".file-name")?.textContent || lastFail.filename || "файл").trim();
+        toast("error", "Ошибка обработки", `${fileName}: ${String(lastFail.error_message || "").slice(0, 400)}`);
+      }
+    }
+  }
+
+  // стартуем только если пользователь авторизован и есть список
+  setInterval(() => {
+    poll().catch(() => {});
+  }, POLL_MS);
+  poll().catch(() => {});
+})();
+</script>
+{% endblock %}

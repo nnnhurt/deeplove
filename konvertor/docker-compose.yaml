@@ -1,0 +1,22 @@
+version: '3.8'
+
+services:
+  konvertor:
+    build: .
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./:/app
+      - konvertor_temp:/tmp/converter
+    environment:
+      - PYTHONUNBUFFERED=1
+    networks:
+      - app_network
+
+volumes:
+  konvertor_temp:
+
+networks:
+  app_network:
+    name: kval_app_network
+    external: true

@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Добро пожаловать{% endblock %}
+{% block content %}
+<section class="hero">
+    <h1>Загрузка данных ЭЭГ</h1>
+    <p class="lead">Сначала создайте аккаунт или войдите — затем отправляйте файлы на конвертацию.</p>
+    <div class="hero-actions">
+        <a class="btn btn-primary" href="{% url 'login' %}">Войти</a>
+        <a class="btn btn-secondary" href="{% url 'register' %}">Регистрация</a>
+    </div>
+</section>
+{% endblock %}
