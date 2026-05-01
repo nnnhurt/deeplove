@@ -47,6 +47,7 @@
                                 </div>
                             {% endif %}
                         </div>
+                        <div data-role="chart" style="margin-top: .5rem;"></div>
                     </li>
                 {% endfor %}
             </ul>
@@ -93,17 +94,69 @@
   }
   .toast.toast-success{ border-color: rgba(34,197,94,.35); }
   .toast.toast-error{ border-color: rgba(239,68,68,.35); }
+  .chart-modal{
+    position: fixed;
+    inset: 0;
+    z-index: 10000;
+    background: rgba(2, 6, 23, .72);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 14px;
+  }
+  .chart-modal__dialog{
+    position: relative;
+    width: min(1280px, calc(100vw - 28px));
+    max-height: calc(100vh - 28px);
+    overflow: auto;
+    background: #ffffff;
+    color: #111827;
+    border-radius: 12px;
+    border: 1px solid rgba(17,24,39,.14);
+    box-shadow: 0 20px 50px rgba(0,0,0,.4);
+    padding: 14px;
+  }
+  .chart-modal__close{
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    border: 0;
+    background: transparent;
+    color: rgba(17,24,39,.72);
+    font-size: 26px;
+    line-height: 1;
+    cursor: pointer;
+    padding: 2px 6px;
+  }
+  .chart-modal__close:hover{ color: rgba(17,24,39,.95); }
+  .chart-tooltip{
+    position: fixed;
+    z-index: 10001;
+    pointer-events: none;
+    display: none;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: rgba(17,24,39,.96);
+    color: #ffffff;
+    border: 1px solid rgba(255,255,255,.14);
+    box-shadow: 0 8px 20px rgba(0,0,0,.25);
+    font-size: 12px;
+    line-height: 1.35;
+    white-space: nowrap;
+  }
 </style>
 
 <script>
 (() => {
   const API_URL = "/api/files/";
   const POLL_MS = 2000;
+  const SLIDING_DEFAULTS = { window_sec: 20, stride_sec: 2, smooth: 5 };
   const originalTitle = document.title;
   let unseenResults = 0;
   let titleTimer = null;
   let titleFlip = false;
   const lastStatusById = new Map();
+  const timelineCache = new Map(); // id -> timeline dict
 
   function asPercent(x) {
     const n = Number(x);
@@ -196,6 +249,460 @@
     }
   }
 
+  function formatTimeLabel(sec) {
+    const s = Number(sec);
+    if (!Number.isFinite(s)) return "";
+    const sign = s < 0 ? "-" : "";
+    const a = Math.abs(s);
+    const mm = Math.floor(a / 60);
+    const ss = Math.floor(a % 60);
+    const ms = Math.round((a - Math.floor(a)) * 1000);
+    if (mm > 0) return `${sign}${mm}:${String(ss).padStart(2, "0")}`;
+    if (ms > 0) return `${sign}${ss}.${String(ms).padStart(3, "0")}s`;
+    return `${sign}${ss}s`;
+  }
+
+  function buildTimelineRender(timelineObj, pps) {
+    if (!timelineObj || typeof timelineObj !== "object") return null;
+    const tl = Array.isArray(timelineObj.timeline) ? timelineObj.timeline : [];
+    if (!tl.length) return null;
+
+    const h = 246;
+    const margin = { top: 10, right: 12, bottom: 62, left: 56 };
+    const innerH = h - margin.top - margin.bottom;
+
+    const xs = tl.map(p => Number(p.t_center)).filter(Number.isFinite);
+    const ys = tl.map(p => Number(p.p_arith_smooth ?? p.p_arith)).filter(Number.isFinite);
+    if (!xs.length || !ys.length) return null;
+    const xMin = Math.min(...xs);
+    const xMax = Math.max(...xs);
+    const yMin = 0;
+    const yMax = 1;
+
+    const durationSec = Math.max(0, xMax - xMin);
+    const plotInnerW = Math.max(120, Math.ceil(durationSec * pps));
+    const plotW = plotInnerW + margin.right;
+
+    const sx = (x) => {
+      if (xMax === xMin) return 0;
+      return ((x - xMin) / (xMax - xMin)) * plotInnerW;
+    };
+    const sy = (y) => margin.top + (1 - (y - yMin) / (yMax - yMin)) * innerH;
+
+    let d = "";
+    let pointsSvg = "";
+    let pointTimeLabels = "";
+    const resultValues = [];
+    for (let i = 0; i < tl.length; i++) {
+      const x = Number(tl[i].t_center);
+      const y = Number(tl[i].p_arith_smooth ?? tl[i].p_arith);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      const px = sx(x).toFixed(2);
+      const py = sy(y).toFixed(2);
+      d += (d ? " L " : "M ") + `${px} ${py}`;
+      resultValues.push(Number(y.toFixed(3)));
+      const tLabel = formatTimeLabel(x);
+      const yPct = Math.round(y * 1000) / 10;
+      const xRaw = Number(x.toFixed(3));
+      const yRaw = Number(y.toFixed(6));
+      pointsSvg += `
+        <g>
+          <circle
+            cx="${px}"
+            cy="${py}"
+            r="11"
+            fill="transparent"
+            data-point="1"
+            data-tip="${escapeHtml(`X=${xRaw} c (${tLabel}) | Y=${yRaw} (P=${yPct}%)`)}"
+          ></circle>
+          <circle
+            cx="${px}"
+            cy="${py}"
+            r="3.5"
+            fill="rgba(17,24,39,.95)"
+            pointer-events="none"
+          ></circle>
+        </g>
+      `;
+      pointTimeLabels += `
+        <line x1="${px}" y1="${h - margin.bottom}" x2="${px}" y2="${h - margin.bottom + 4}" stroke="rgba(17,24,39,.35)" />
+        <text x="${px}" y="${h - margin.bottom + 16}" text-anchor="middle" font-size="10" fill="rgba(17,24,39,.75)">
+          ${escapeHtml(tLabel)}
+        </text>
+      `;
+    }
+
+    const title = `Вероятность ARITHMETIC — окно=${timelineObj.window_sec}s, шаг=${timelineObj.stride_sec}s, smooth=${timelineObj.smooth}`;
+    const resultArrayText = `[${resultValues.map((v) => v.toFixed(3)).join(", ")}]`;
+
+    const yTicks = [0, 25, 50, 75, 100];
+
+    const grid = yTicks.map(pct => {
+      const y = sy(pct / 100).toFixed(2);
+      return `<line x1="0" y1="${y}" x2="${plotInnerW}" y2="${y}" stroke="rgba(17,24,39,.08)" />`;
+    }).join("");
+
+    const yLabels = yTicks.map(pct => {
+      const y = sy(pct / 100).toFixed(2);
+      return `
+        <line x1="${margin.left - 4}" y1="${y}" x2="${margin.left}" y2="${y}" stroke="rgba(17,24,39,.35)" />
+        <text x="${margin.left - 8}" y="${(Number(y) + 4).toFixed(2)}" text-anchor="end" font-size="11" fill="rgba(17,24,39,.75)">${pct}%</text>
+      `;
+    }).join("");
+
+    const yAxisSvg = `
+      <svg viewBox="0 0 ${margin.left} ${h}" style="display:block; background:#ffffff; width:${margin.left}px; height:${h}px;">
+        <line x1="${margin.left - 1}" y1="${margin.top}" x2="${margin.left - 1}" y2="${h - margin.bottom}" stroke="rgba(17,24,39,.45)" />
+        ${yLabels}
+        <text x="14" y="${(margin.top + innerH / 2).toFixed(2)}" transform="rotate(-90 14 ${(margin.top + innerH / 2).toFixed(2)})" text-anchor="middle" font-size="12" fill="rgba(17,24,39,.85)">Уверенность, % (ARITHMETIC)</text>
+      </svg>
+    `;
+
+    const plotSvg = `
+      <svg viewBox="0 0 ${plotW} ${h}" style="display:block; background:#ffffff; width:100%; height:${h}px;">
+        ${grid}
+        <line x1="0" y1="${h - margin.bottom}" x2="${plotInnerW}" y2="${h - margin.bottom}" stroke="rgba(17,24,39,.45)" />
+        ${pointTimeLabels}
+        <path d="${d}" fill="none" stroke="rgba(17,24,39,.90)" stroke-width="2" />
+        ${pointsSvg}
+        <text x="${(plotInnerW / 2).toFixed(2)}" y="${h - 8}" text-anchor="middle" font-size="12" fill="rgba(17,24,39,.85)">Время, с</text>
+      </svg>
+    `;
+
+    return { title, resultArrayText, h, plotW, yAxisW: margin.left, yAxisSvg, plotSvg };
+  }
+
+  function initChartScroller(chart) {
+    const scroller = chart.querySelector('[data-role="chart-scroll"]');
+    if (!scroller) return;
+
+    function clamp(v, min, max) {
+      return Math.min(max, Math.max(min, v));
+    }
+
+    const saved = Number(chart.dataset.scrollLeft || 0);
+    const savedCenterRatio = Number(chart.dataset.scrollCenterRatio);
+    const maxScroll = scroller.scrollWidth - scroller.clientWidth;
+    if (maxScroll > 0 && Number.isFinite(savedCenterRatio)) {
+      const targetLeft = (savedCenterRatio * scroller.scrollWidth) - (scroller.clientWidth / 2);
+      scroller.scrollLeft = clamp(targetLeft, 0, maxScroll);
+    } else if (Number.isFinite(saved) && saved > 0) {
+      scroller.scrollLeft = saved;
+    }
+
+    scroller.addEventListener("scroll", () => {
+      chart.dataset.scrollLeft = String(scroller.scrollLeft);
+    }, { passive: true });
+
+    // Вертикальное колесо мыши прокручивает таймлайн по X внутри графика.
+    scroller.addEventListener("wheel", (evt) => {
+      const maxScroll = scroller.scrollWidth - scroller.clientWidth;
+      if (maxScroll <= 0) return;
+      if (Math.abs(evt.deltaY) <= Math.abs(evt.deltaX)) return;
+      evt.preventDefault();
+      scroller.scrollLeft += evt.deltaY;
+    }, { passive: false });
+
+    // Drag-to-scroll по самому графику.
+    let dragging = false;
+    let startX = 0;
+    let startLeft = 0;
+    scroller.style.cursor = "grab";
+
+    scroller.addEventListener("pointerdown", (evt) => {
+      const maxScroll = scroller.scrollWidth - scroller.clientWidth;
+      if (maxScroll <= 0) return;
+      dragging = true;
+      startX = evt.clientX;
+      startLeft = scroller.scrollLeft;
+      scroller.style.cursor = "grabbing";
+      if (scroller.setPointerCapture) scroller.setPointerCapture(evt.pointerId);
+    });
+
+    scroller.addEventListener("pointermove", (evt) => {
+      if (!dragging) return;
+      const dx = evt.clientX - startX;
+      scroller.scrollLeft = startLeft - dx;
+    });
+
+    const stopDrag = (evt) => {
+      if (!dragging) return;
+      dragging = false;
+      scroller.style.cursor = "grab";
+      if (evt && scroller.releasePointerCapture && evt.pointerId != null) {
+        try { scroller.releasePointerCapture(evt.pointerId); } catch {}
+      }
+    };
+    scroller.addEventListener("pointerup", stopDrag);
+    scroller.addEventListener("pointercancel", stopDrag);
+    scroller.addEventListener("pointerleave", stopDrag);
+  }
+
+  function initPointTooltips(rootEl) {
+    if (!rootEl) return;
+    const points = rootEl.querySelectorAll("circle[data-point='1']");
+    if (!points.length) return;
+
+    let tooltip = document.getElementById("chart-point-tooltip");
+    if (!tooltip) {
+      tooltip = document.createElement("div");
+      tooltip.id = "chart-point-tooltip";
+      tooltip.className = "chart-tooltip";
+      document.body.appendChild(tooltip);
+    }
+
+    const hide = () => {
+      tooltip.style.display = "none";
+      tooltip.textContent = "";
+    };
+
+    const move = (evt) => {
+      if (tooltip.style.display !== "block") return;
+      const offset = 14;
+      tooltip.style.left = `${evt.clientX + offset}px`;
+      tooltip.style.top = `${evt.clientY + offset}px`;
+    };
+
+    points.forEach((point) => {
+      point.style.cursor = "pointer";
+      point.addEventListener("mouseenter", (evt) => {
+        const text = point.getAttribute("data-tip") || "";
+        if (!text) return;
+        tooltip.textContent = text;
+        tooltip.style.display = "block";
+        move(evt);
+      });
+      point.addEventListener("mousemove", move);
+      point.addEventListener("mouseleave", hide);
+    });
+  }
+
+  function openTimelineFullscreen(timelineObj, startPps) {
+    const ppsMin = 2;
+    const ppsMax = 60;
+    let pps = Math.max(ppsMin, Math.min(ppsMax, Number(startPps) || 10));
+
+    const overlay = document.createElement("div");
+    overlay.className = "chart-modal";
+    overlay.innerHTML = `
+      <div class="chart-modal__dialog" role="dialog" aria-modal="true" aria-label="График на весь экран">
+        <button type="button" class="chart-modal__close" aria-label="Закрыть">×</button>
+        <div data-role="modal-body"></div>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+    const prevBodyOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    const close = () => {
+      document.body.style.overflow = prevBodyOverflow;
+      overlay.remove();
+      document.removeEventListener("keydown", onEsc);
+    };
+    const onEsc = (evt) => {
+      if (evt.key === "Escape") close();
+    };
+    document.addEventListener("keydown", onEsc);
+
+    overlay.addEventListener("click", (evt) => {
+      if (evt.target === overlay) close();
+    });
+    const closeBtn = overlay.querySelector(".chart-modal__close");
+    if (closeBtn) closeBtn.addEventListener("click", close);
+
+    const modalBody = overlay.querySelector('[data-role="modal-body"]');
+    if (!modalBody) return;
+
+    const renderModal = () => {
+      const data = buildTimelineRender(timelineObj, pps);
+      if (!data) {
+        modalBody.innerHTML = `<div class="form-error">Не удалось построить график.</div>`;
+        return;
+      }
+      modalBody.innerHTML = `
+        <div class="muted" style="margin: 0 34px .35rem 0;">${escapeHtml(data.title)}</div>
+        <div class="muted" style="display:flex; gap:12px; align-items:center; justify-content:space-between; margin-bottom:.5rem; flex-wrap:wrap;">
+          <span>Масштаб по X: <strong><span data-role="modal-pps">${Math.round(pps)}</span> px/с</strong></span>
+          <label style="display:flex; gap:10px; align-items:center;">
+            <span>зум</span>
+            <input data-role="modal-scale" type="range" min="${ppsMin}" max="${ppsMax}" step="1" value="${Math.round(pps)}" />
+          </label>
+        </div>
+        <div style="background:#ffffff; border-radius:10px; border:1px solid rgba(17,24,39,.12); overflow:hidden;">
+          <div style="display:flex; width:100%; min-width:0;">
+            <div data-role="y-axis-sticky" style="position:sticky; left:0; z-index:2; flex:0 0 ${data.yAxisW}px; width:${data.yAxisW}px; background:#ffffff; border-right:1px solid rgba(17,24,39,.10);">
+              ${data.yAxisSvg}
+            </div>
+            <div data-role="chart-scroll" style="overflow-x:auto; overflow-y:hidden; width:100%; -webkit-overflow-scrolling:touch; touch-action:pan-x;">
+              <div data-role="chart-content" style="width:${data.plotW}px; min-width:100%; height:${data.h}px;">
+                ${data.plotSvg}
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="muted" style="margin-top:.5rem; font-size:12px;">
+          <div><strong>Массив результатов:</strong></div>
+          <div style="margin-top:.2rem; font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; white-space:nowrap; overflow-x:auto; max-width:100%;">
+            ${escapeHtml(data.resultArrayText)}
+          </div>
+        </div>
+      `;
+      initChartScroller(modalBody);
+      initPointTooltips(modalBody);
+      const slider = modalBody.querySelector('[data-role="modal-scale"]');
+      if (slider) {
+        slider.addEventListener("input", () => {
+          const v = Number(slider.value);
+          if (!Number.isFinite(v)) return;
+          const scroller = modalBody.querySelector('[data-role="chart-scroll"]');
+          if (scroller && scroller.scrollWidth > 0) {
+            const centerRatio = (scroller.scrollLeft + (scroller.clientWidth / 2)) / scroller.scrollWidth;
+            modalBody.dataset.scrollCenterRatio = String(centerRatio);
+            modalBody.dataset.scrollLeft = String(scroller.scrollLeft);
+          }
+          pps = v;
+          renderModal();
+        }, { passive: true });
+      }
+    };
+
+    renderModal();
+  }
+
+  function drawTimeline(li, timelineObj) {
+    const chart = li.querySelector('[data-role="chart"]');
+    if (!chart) return;
+    if (!timelineObj || typeof timelineObj !== "object") return;
+    const prevScroller = chart.querySelector('[data-role="chart-scroll"]');
+    if (prevScroller) {
+      chart.dataset.scrollLeft = String(prevScroller.scrollLeft);
+      if (prevScroller.scrollWidth > 0) {
+        const centerRatio = (prevScroller.scrollLeft + (prevScroller.clientWidth / 2)) / prevScroller.scrollWidth;
+        chart.dataset.scrollCenterRatio = String(centerRatio);
+      }
+    }
+
+    // Horizontal scale (px per second) + horizontal scroll.
+    const STORAGE_KEY = "eeg_timeline_px_per_sec";
+    const defaultPps = 10; // px/сек
+    const pps = Math.max(
+      2,
+      Math.min(
+        60,
+        Number(localStorage.getItem(STORAGE_KEY) || defaultPps)
+      )
+    );
+    const data = buildTimelineRender(timelineObj, pps);
+    if (!data) return;
+
+    const scaleId = `scale-${String(li.getAttribute("data-record-id") || "").slice(0, 8)}`;
+    chart.innerHTML = `
+      <div class="muted" style="margin-bottom: .25rem;">${escapeHtml(data.title)}</div>
+      <div class="muted" style="display:flex; gap:12px; align-items:center; justify-content:space-between; margin-bottom:.35rem; flex-wrap:wrap;">
+        <span>Масштаб по X: <strong><span data-role="pps">${Math.round(pps)}</span> px/с</strong></span>
+        <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+          <label style="display:flex; gap:10px; align-items:center;">
+            <span>зум</span>
+            <input id="${escapeHtml(scaleId)}" type="range" min="2" max="60" step="1" value="${escapeHtml(String(Math.round(pps)))}" />
+          </label>
+          <button type="button" data-role="open-chart-fullscreen" class="btn btn-secondary" style="padding:.35rem .75rem; font-size:12px;">
+            Открыть на весь экран
+          </button>
+        </div>
+      </div>
+      <div style="background:#ffffff; border-radius:10px; border:1px solid rgba(17,24,39,.12); overflow:hidden; max-width:100%; min-width:0;">
+        <div style="display:flex; width:100%; min-width:0;">
+          <div data-role="y-axis-sticky" style="position:sticky; left:0; z-index:2; flex:0 0 ${data.yAxisW}px; width:${data.yAxisW}px; background:#ffffff; border-right:1px solid rgba(17,24,39,.10);">
+            ${data.yAxisSvg}
+          </div>
+          <div data-role="chart-scroll" style="overflow-x:auto; overflow-y:hidden; width:100%; min-width:0; -webkit-overflow-scrolling:touch; touch-action:pan-x;">
+            <div data-role="chart-content" style="width:${data.plotW}px; min-width:100%; height:${data.h}px;">
+              ${data.plotSvg}
+            </div>
+          </div>
+        </div>
+        <div style="display:flex; gap:16px; flex-wrap:wrap; align-items:center; padding:10px 12px; border-top:1px solid rgba(17,24,39,.10); color:rgba(17,24,39,.85); font-size:12px;">
+          <span style="display:inline-flex; gap:8px; align-items:center;">
+            <span style="display:inline-block; width:28px; height:0; border-top:2px solid rgba(17,24,39,.90);"></span>
+            <span><strong>P(ARITHMETIC)</strong>, %</span>
+          </span>
+        </div>
+      </div>
+      <div class="muted" style="margin-top:.5rem; font-size:12px;">
+        <div><strong>Массив результатов:</strong></div>
+        <div style="margin-top:.2rem; font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; white-space:nowrap; overflow-x:auto; max-width:100%;">
+          ${escapeHtml(data.resultArrayText)}
+        </div>
+      </div>
+    `;
+    initChartScroller(chart);
+    initPointTooltips(chart);
+
+    const openBtn = chart.querySelector('[data-role="open-chart-fullscreen"]');
+    if (openBtn) {
+      openBtn.addEventListener("click", () => {
+        const slider = document.getElementById(scaleId);
+        const currentPps = Number(slider ? slider.value : pps);
+        openTimelineFullscreen(timelineObj, currentPps);
+      });
+    }
+
+    const slider = document.getElementById(scaleId);
+    if (slider) {
+      slider.addEventListener("input", () => {
+        const v = Number(slider.value);
+        if (Number.isFinite(v)) {
+          localStorage.setItem(STORAGE_KEY, String(v));
+          const scroller = chart.querySelector('[data-role="chart-scroll"]');
+          if (scroller) {
+            chart.dataset.scrollLeft = String(scroller.scrollLeft);
+            if (scroller.scrollWidth > 0) {
+              const centerRatio = (scroller.scrollLeft + (scroller.clientWidth / 2)) / scroller.scrollWidth;
+              chart.dataset.scrollCenterRatio = String(centerRatio);
+            }
+          }
+          // перерисовка с новым масштабом
+          drawTimeline(li, timelineObj);
+        }
+      }, { passive: true });
+    }
+  }
+
+  async function ensureTimeline(li, rec) {
+    const id = String(rec.id || li.getAttribute("data-record-id") || "");
+    if (!id) return;
+    if (timelineCache.has(id)) {
+      drawTimeline(li, timelineCache.get(id));
+      return;
+    }
+    if (rec.result_timeline && typeof rec.result_timeline === "object") {
+      timelineCache.set(id, rec.result_timeline);
+      drawTimeline(li, rec.result_timeline);
+      return;
+    }
+    // Ленивая подгрузка: просим бекенд посчитать/отдать timeline.
+    const chart = li.querySelector('[data-role="chart"]');
+    if (chart && !chart.innerHTML.trim()) {
+      chart.innerHTML = `<div class="muted">Строю график…</div>`;
+    }
+    const url = `${API_URL}${encodeURIComponent(id)}/timeline/?window_sec=${SLIDING_DEFAULTS.window_sec}&stride_sec=${SLIDING_DEFAULTS.stride_sec}&smooth=${SLIDING_DEFAULTS.smooth}`;
+    const resp = await fetch(url, { credentials: "same-origin" });
+    if (!resp.ok) {
+      let msg = `Не удалось получить timeline (HTTP ${resp.status})`;
+      try {
+        const t = await resp.text();
+        if (t) msg = `${msg}: ${t.slice(0, 300)}`;
+      } catch {}
+      if (chart) chart.innerHTML = `<div class="form-error" style="white-space: pre-wrap;">${escapeHtml(msg)}</div>`;
+      return;
+    }
+    const data = await resp.json();
+    if (data && typeof data === "object") {
+      timelineCache.set(id, data);
+      drawTimeline(li, data);
+    }
+  }
+
   function updateRow(li, rec) {
     const badge = li.querySelector('[data-role="status-badge"]');
     const result = li.querySelector('[data-role="result"]');
@@ -219,6 +726,7 @@
           </div>
         </div>
       `;
+      ensureTimeline(li, rec).catch(() => {});
       return;
     }
 
@@ -229,6 +737,8 @@
 
     // pending/processing: очищаем блок результата, чтобы он появлялся автоматически
     result.innerHTML = "";
+    const chart = li.querySelector('[data-role="chart"]');
+    if (chart) chart.innerHTML = "";
   }
 
   async function poll() {

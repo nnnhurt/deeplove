@@ -7,6 +7,7 @@ import pickle
 from dataclasses import dataclass
 from typing import Any, Literal, Sequence
 
+import boto3
 import httpx
 import numpy as np
 import pandas as pd
@@ -108,6 +109,42 @@ class EEGClassifierService:
                 # поэтому в таком случае падаем назад на download_url.
                 if not ref.download_url:
                     raise
+        if ref.download_url:
+            # Если это S3 gateway (SeaweedFS) и он требует подписи — HTTP GET даст 403.
+            # В таком случае пробуем прочитать объект через boto3 (S3 API) по bucket/key из URL.
+            try:
+                from urllib.parse import urlparse
+
+                parsed = urlparse(ref.download_url)
+                if parsed.scheme and parsed.netloc and parsed.path:
+                    path = parsed.path.lstrip("/")
+                    bucket, _, key = path.partition("/")
+                    if bucket and key:
+                        endpoint_url = (os.getenv("AWS_S3_ENDPOINT_URL") or "").strip()
+                        if endpoint_url:
+                            p2 = urlparse(endpoint_url)
+                            host = p2.hostname or ""
+                            if (not p2.scheme) or (not p2.netloc) or ("_" in host):
+                                endpoint_url = ""
+                        if not endpoint_url:
+                            endpoint_url = f"{parsed.scheme}://{parsed.netloc}"
+
+                        access = (os.getenv("AWS_ACCESS_KEY_ID") or "").strip()
+                        secret = (os.getenv("AWS_SECRET_ACCESS_KEY") or "").strip()
+                        if access and secret:
+                            s3 = boto3.client(
+                                "s3",
+                                endpoint_url=endpoint_url,
+                                aws_access_key_id=access,
+                                aws_secret_access_key=secret,
+                            )
+                            obj = s3.get_object(Bucket=bucket, Key=key)
+                            data = obj["Body"].read()
+                            buf = io.BytesIO(data)
+                            return pd.read_csv(buf, header=None, dtype=np.float32).values
+            except Exception:
+                # Если S3-путь не распарсили/не смогли скачать — падаем назад на HTTP.
+                pass
         if ref.download_url:
             timeout = httpx.Timeout(120.0, connect=10.0)
             async with httpx.AsyncClient(timeout=timeout) as client:
@@ -280,4 +317,101 @@ class EEGClassifierService:
         res_a = self._predict_from_features(feat_a - subj_mean)
         res_b = self._predict_from_features(feat_b - subj_mean)
         return {a.role: res_a, b.role: res_b}
+
+    async def predict_sliding_single(
+        self,
+        ref: FileRef,
+        *,
+        window_sec: int = 20,
+        stride_sec: int = 1,
+        smooth: int = 5,
+        min_window_sec: int = 15,
+    ) -> dict[str, Any]:
+        """
+        Скользящее окно для одного CSV: извлекаем признаки по окнам и нормализуем как в single-file режиме
+        (вычитанием population_mean), чтобы получить timeline вероятностей для фронта.
+
+        Важно: window_sec < 15с может "ломать" temporal-features (они строятся из сегментов по 5с),
+        поэтому принудительно валидируем минимальную длину окна.
+        """
+        if int(window_sec) < int(min_window_sec):
+            raise ValueError(f"window_sec must be >= {min_window_sec}")
+        if int(stride_sec) <= 0:
+            raise ValueError("stride_sec must be > 0")
+        if int(smooth) < 0:
+            raise ValueError("smooth must be >= 0")
+
+        art = self._load_artifact()
+        data = await self._read_csv_matrix(ref)
+
+        T = int(data.shape[0])
+        fs = int(self.FS)
+        window_samples = int(window_sec * fs)
+        stride_samples = int(stride_sec * fs)
+        if T < window_samples:
+            raise ValueError(f"Target file too short: {T / fs:.1f}s < window {window_sec}s")
+
+        n_windows = (T - window_samples) // stride_samples + 1
+        labels = {0: "REST", 1: "ARITHMETIC"}
+
+        pop_mean = np.asarray(art["population_mean"], dtype=np.float32)
+        timeline: list[dict[str, Any]] = []
+        p_arith_vals: list[float] = []
+
+        for i in range(n_windows):
+            start = i * stride_samples
+            end = start + window_samples
+            window = data[start:end]
+            feats = self._extract_all_features(window)
+            feats = feats - pop_mean
+            r = self._predict_from_features(feats)
+
+            p_rest = float(r.proba[0]) if len(r.proba) > 0 else 0.0
+            p_arith = float(r.proba[1]) if len(r.proba) > 1 else 0.0
+            pred_int = 1 if r.pred_label == "ARITHMETIC" else 0
+
+            p_arith_vals.append(p_arith)
+            timeline.append(
+                {
+                    "idx": i,
+                    "t_start": start / fs,
+                    "t_end": end / fs,
+                    "t_center": (start + window_samples / 2) / fs,
+                    "p_rest": p_rest,
+                    "p_arith": p_arith,
+                    "pred": labels.get(pred_int, r.pred_label),
+                    "pred_int": pred_int,
+                    "confidence": float(max(p_rest, p_arith)),
+                }
+            )
+
+        if smooth and smooth > 1 and timeline:
+            p = np.asarray([t["p_arith"] for t in timeline], dtype=np.float32)
+            kernel = np.ones(int(smooth), dtype=np.float32) / float(smooth)
+            p_s = np.convolve(p, kernel, mode="same")
+            for t, ps in zip(timeline, p_s):
+                t["p_arith_smooth"] = float(ps)
+                t["p_rest_smooth"] = float(1.0 - float(ps))
+
+        p_arr = np.asarray(p_arith_vals, dtype=np.float32)
+        mean_p = float(p_arr.mean()) if p_arr.size else 0.0
+        summary = {
+            "mean_p_arith": mean_p,
+            "median_p_arith": float(np.median(p_arr)) if p_arr.size else 0.0,
+            "max_p_arith": float(p_arr.max()) if p_arr.size else 0.0,
+            "min_p_arith": float(p_arr.min()) if p_arr.size else 0.0,
+            "fraction_arith": float((p_arr > 0.5).mean()) if p_arr.size else 0.0,
+            "overall_verdict": "ARITHMETIC" if mean_p > 0.5 else "REST",
+        }
+
+        return {
+            "sample_rate": fs,
+            "window_sec": int(window_sec),
+            "stride_sec": int(stride_sec),
+            "smooth": int(smooth),
+            "n_windows": int(len(timeline)),
+            "target_duration": float(T / fs),
+            "summary": summary,
+            "timeline": timeline,
+        }
 

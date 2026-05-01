@@ -121,6 +121,17 @@ def handle_converted_file_payload(payload: dict[str, Any]) -> None:
                     rec.result_pred = str(mr.get("pred") or "")
                     proba = mr.get("proba")
                     rec.result_proba = proba if isinstance(proba, (list, dict)) else None
-                    rec.save(update_fields=["result_pred", "result_proba", "updated_at"])
+                    # сохраняем ссылки на артефакты konvertor → пригодится фронту/таймлайну
+                    rec.s3_raw_url = str(payload.get("s3_raw_url") or "")
+                    rec.s3_normalized_url = str(payload.get("s3_normalized_url") or "")
+                    rec.save(
+                        update_fields=[
+                            "result_pred",
+                            "result_proba",
+                            "s3_raw_url",
+                            "s3_normalized_url",
+                            "updated_at",
+                        ]
+                    )
         except Exception:
             logger.exception("Не удалось сохранить результат классификации в FileRecord")

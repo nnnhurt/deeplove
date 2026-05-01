@@ -117,6 +117,19 @@ class InferResponse(BaseModel):
     note: str = ""
 
 
+class SlidingRequest(BaseModel):
+    file_id: str | None = None
+    local_path: str | None = None
+    download_url: str | None = None
+    csv_filename: str | None = None
+    original_name: str | None = None
+    window_sec: int = Field(default=20, ge=1)
+    stride_sec: int = Field(default=1, ge=1)
+    smooth: int = Field(default=5, ge=0)
+
+    model_config = {"extra": "allow"}
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok", "service": "model_stub"}
@@ -267,6 +280,62 @@ async def infer(body: InferRequest) -> dict[str, Any]:
         raise HTTPException(status_code=503, detail="Mock service disabled for testing")
     logger.info("mock infer request file_id=%s", payload.get("file_id"))
     return _service.infer(payload)
+
+
+@app.post("/v1/infer-sliding")
+async def infer_sliding(body: SlidingRequest) -> dict[str, Any]:
+    payload = body.model_dump(exclude_none=True)
+    if not payload.get("download_url") and not payload.get("local_path"):
+        raise HTTPException(status_code=400, detail="download_url or local_path required")
+
+    window_sec = int(payload.get("window_sec") or 20)
+    stride_sec = int(payload.get("stride_sec") or 1)
+    smooth = int(payload.get("smooth") or 0)
+    if window_sec < 15:
+        raise HTTPException(status_code=400, detail="window_sec must be >= 15")
+
+    t0 = time.perf_counter()
+    try:
+        ref = FileRef(
+            role="raw",
+            local_path=payload.get("local_path"),
+            download_url=payload.get("download_url"),
+            filename=payload.get("csv_filename") or payload.get("original_name"),
+        )
+        res = await _eeg.predict_sliding_single(
+            ref,
+            window_sec=window_sec,
+            stride_sec=stride_sec,
+            smooth=smooth,
+        )
+        EEG_INFER_SECONDS.labels(mode="sliding").observe(time.perf_counter() - t0)
+        logger.info(
+            "eeg sliding результат file_id=%s win=%s stride=%s smooth=%s n_windows=%s mean_p_arith=%.3f",
+            payload.get("file_id"),
+            window_sec,
+            stride_sec,
+            smooth,
+            res.get("n_windows"),
+            float((res.get("summary") or {}).get("mean_p_arith") or 0.0),
+        )
+        return {
+            "mock": False,
+            "file_id": payload.get("file_id"),
+            "download_url": payload.get("download_url"),
+            "model_raw": res,
+            "note": "EEG classifier: sliding-window mode",
+        }
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except httpx.HTTPStatusError as e:
+        status = e.response.status_code if e.response is not None else 500
+        code = 400 if 400 <= int(status) < 500 else 503
+        raise HTTPException(status_code=code, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception("EEG sliding inference failed")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 def get_service() -> MockInferenceService:

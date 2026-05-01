@@ -3,6 +3,7 @@ import logging
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.http import HttpResponse, JsonResponse
+from django.conf import settings
 from rest_framework import generics, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, MultiPartParser
@@ -173,6 +174,82 @@ class FileRecordViewSet(viewsets.ModelViewSet):
                 {"error": f"Ошибка конвертации: {str(e)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+    @action(detail=True, methods=["get"])
+    def timeline(self, request, pk=None):
+        """
+        Возвращает timeline (sliding window) для записи.
+        При первом запросе может вычислить её через model_stub и закэшировать в БД.
+        """
+        file_record = self.get_object()
+        if file_record.status != FileRecord.Status.COMPLETED:
+            return Response(
+                {"detail": "Файл ещё не обработан"},
+                status=status.HTTP_409_CONFLICT,
+            )
+        if not file_record.s3_raw_url:
+            return Response(
+                {"detail": "Нет ссылки на raw.csv (s3_raw_url)"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        window_sec = int(request.query_params.get("window_sec", 20))
+        stride_sec = int(request.query_params.get("stride_sec", 1))
+        smooth = int(request.query_params.get("smooth", 5))
+
+        cached = file_record.result_timeline
+        if isinstance(cached, dict):
+            try:
+                if (
+                    int(cached.get("window_sec") or 0) == window_sec
+                    and int(cached.get("stride_sec") or 0) == stride_sec
+                    and int(cached.get("smooth") or 0) == smooth
+                ):
+                    return Response(cached, status=status.HTTP_200_OK)
+            except Exception:
+                pass
+
+        base = (getattr(settings, "MODEL_STUB_URL", None) or "").strip()
+        if not base:
+            return Response(
+                {"detail": "MODEL_STUB_URL не настроен"},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        import httpx
+
+        url = f"{base.rstrip('/')}/v1/infer-sliding"
+        timeout = httpx.Timeout(180.0, connect=10.0)
+        with httpx.Client(timeout=timeout) as client:
+            r = client.post(
+                url,
+                json={
+                    "file_id": str(file_record.id),
+                    "download_url": file_record.s3_raw_url,
+                    "window_sec": window_sec,
+                    "stride_sec": stride_sec,
+                    "smooth": smooth,
+                },
+            )
+            try:
+                r.raise_for_status()
+            except httpx.HTTPStatusError:
+                return Response(
+                    {"detail": r.text[:2000]},
+                    status=status.HTTP_400_BAD_REQUEST if 400 <= r.status_code < 500 else status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+            data = r.json()
+
+        model_raw = data.get("model_raw") if isinstance(data, dict) else None
+        if not isinstance(model_raw, dict):
+            return Response(
+                {"detail": "Некорректный ответ model_stub"},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        file_record.result_timeline = model_raw
+        file_record.save(update_fields=["result_timeline", "updated_at"])
+        return Response(model_raw, status=status.HTTP_200_OK)
 
 
 class FileUploadView(generics.CreateAPIView):

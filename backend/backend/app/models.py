@@ -91,6 +91,21 @@ class FileRecord(models.Model):
         blank=True,
         verbose_name="Вероятности классов",
     )
+    s3_raw_url = models.TextField(
+        verbose_name="S3 URL сырого CSV (raw.csv) от konvertor",
+        blank=True,
+        default="",
+    )
+    s3_normalized_url = models.TextField(
+        verbose_name="S3 URL нормализованных данных (normalized.json) от konvertor",
+        blank=True,
+        default="",
+    )
+    result_timeline = models.JSONField(
+        null=True,
+        blank=True,
+        verbose_name="Timeline вероятностей (sliding window)",
+    )
     
     # Временные метки
     created_at = models.DateTimeField(auto_now_add=True, verbose_name='Создан')

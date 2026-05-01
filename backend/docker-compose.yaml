@@ -62,6 +62,7 @@ services:
     environment:
       - CONVERTER_SERVICE_URL=http://konvertor:8001
       - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+      - MODEL_STUB_URL=http://model_stub:8002
       # Добавляем переменные для SeaweedFS S3
       - AWS_ACCESS_KEY_ID=seaweedfs
       - AWS_SECRET_ACCESS_KEY=seaweedfs_secret
@@ -99,6 +100,10 @@ services:
       - ../eeg_weight.pkl:/app/eeg_weight.pkl:ro
     environment:
       - EEG_MODEL_ARTIFACT_PATH=/app/eeg_weight.pkl
+      - AWS_ACCESS_KEY_ID=seaweedfs
+      - AWS_SECRET_ACCESS_KEY=seaweedfs_secret
+      - AWS_S3_ENDPOINT_URL=http://s3:8333
+      - AWS_S3_VERIFY=False
 
   rabbitmq_consumer:
     build:

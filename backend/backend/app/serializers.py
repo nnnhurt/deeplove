@@ -22,7 +22,8 @@ class FileRecordSerializer(serializers.ModelSerializer):
             'id', 'file', 'filename', 'file_size', 'file_size_display',
             'content_type', 'status', 'description', 'created_at',
             'updated_at', 'file_url', 'file_extension',
-            'error_message', 'result_pred', 'result_proba', 'status_display'
+            'error_message', 'result_pred', 'result_proba', 'status_display',
+            's3_raw_url', 's3_normalized_url', 'result_timeline'
         ]
         read_only_fields = [
             'id', 'filename', 'file_size', 'content_type',
